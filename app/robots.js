@@ -9,7 +9,7 @@ export default function robots() {
         // Workspace pages hold private, unauthenticated user content
         // addressable only by knowing the invite code — they should
         // never be crawled or cached by search engines.
-        disallow: "/workspace/",
+        disallow: ["/workspace/", "/share/"],
       },
     ],
     sitemap: `${siteUrl}/sitemap.xml`,

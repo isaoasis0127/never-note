@@ -16,6 +16,7 @@ import {
   addDoc,
   arrayUnion,
   arrayRemove,
+  deleteField,
 } from "firebase/firestore";
 import { ref, onDisconnect, onValue, remove, set } from "firebase/database";
 import { ref as storageRef, uploadBytes, getDownloadURL, deleteObject } from "firebase/storage";
@@ -24,6 +25,14 @@ import { isValidWorkspaceCode } from "@/lib/workspaceCode";
 import { addRecentWorkspace, getLastVisitedAt } from "@/lib/recentWorkspaces";
 import { MAX_ATTACHMENT_SIZE, MAX_ATTACHMENTS_PER_NOTE, formatFileSize, attachmentStoragePath } from "@/lib/attachments";
 import { makeNoteLink, extractLinkTokens, findBacklinks } from "@/lib/noteLinks";
+import {
+  generateShareToken,
+  makeShareUrl,
+  writeShareDoc,
+  uploadFileToShare,
+  reconcileSharedFiles,
+  deleteShare,
+} from "@/lib/shares";
 import GiraffeLogo from "@/components/GiraffeLogo";
 
 const AUTOSAVE_DELAY_MS = 600;
@@ -66,6 +75,10 @@ export default function WorkspaceClient() {
   const [crossWorkspaceTitles, setCrossWorkspaceTitles] = useState({});
   const [previousVisitAt, setPreviousVisitAt] = useState(null);
   const [showTrash, setShowTrash] = useState(false);
+  const [shareOpen, setShareOpen] = useState(false);
+  const [shareBusy, setShareBusy] = useState(false);
+  const [shareError, setShareError] = useState("");
+  const [shareNotice, setShareNotice] = useState("");
 
   const saveTimer = useRef(null);
   const skipNextRemoteSync = useRef(false);
@@ -143,6 +156,20 @@ export default function WorkspaceClient() {
   }, [code]);
 
   const selectedNote = notes.find((n) => n.id === selectedId) || null;
+
+  // Autosave timers fire later than the render that scheduled them;
+  // this lets them read the note's CURRENT share state (token and
+  // shared files) rather than whatever it was when the timer was set.
+  const selectedNoteRef = useRef(null);
+  selectedNoteRef.current = selectedNote;
+
+  // The share panel belongs to one note — close it (and clear its
+  // messages) when switching to another.
+  useEffect(() => {
+    setShareOpen(false);
+    setShareError("");
+    setShareNotice("");
+  }, [selectedId]);
 
   const outgoingTokens = useMemo(() => {
     if (!selectedId) return [];
@@ -257,6 +284,17 @@ export default function WorkspaceClient() {
         content,
         updatedAt: serverTimestamp(),
       });
+      // If this note is shared, keep the public copy current. Any
+      // collaborator's client does this, not just whoever shared it,
+      // because the share token lives on the note itself.
+      const live = selectedNoteRef.current;
+      if (live && live.id === selectedId && live.shareToken) {
+        try {
+          await writeShareDoc(live.shareToken, { title, content, sharedFiles: live.sharedFiles });
+        } catch (err) {
+          // The note itself saved; the next edit will retry the share copy.
+        }
+      }
       setSaveState("saved");
     }, AUTOSAVE_DELAY_MS);
     return () => clearTimeout(saveTimer.current);
@@ -280,6 +318,18 @@ export default function WorkspaceClient() {
   // confirm dialog needed since this step is reversible (see
   // handleRestoreNote / handlePermanentDelete below).
   async function handleDelete(noteId) {
+    // A trashed note must not stay publicly readable, so end any
+    // share first. If that fails, don't trash — otherwise the note
+    // would vanish from the list while its public link stayed live.
+    const target = notes.find((n) => n.id === noteId);
+    if (target?.shareToken) {
+      try {
+        await stopSharing(target);
+      } catch (err) {
+        window.alert("共有の停止に失敗したため、ゴミ箱に移動できませんでした。もう一度お試しください。");
+        return;
+      }
+    }
     await updateDoc(doc(db, "workspaces", code, "notes", noteId), {
       trashed: true,
       trashedAt: serverTimestamp(),
@@ -304,6 +354,10 @@ export default function WorkspaceClient() {
     if (note?.attachments?.length) {
       await Promise.allSettled(note.attachments.map((a) => deleteObject(storageRef(storage, a.path))));
     }
+    if (note?.shareToken) {
+      // Normally already ended when the note was trashed.
+      await Promise.allSettled([deleteShare(note.shareToken, note.sharedFiles)]);
+    }
     await deleteDoc(doc(db, "workspaces", code, "notes", noteId));
     if (selectedId === noteId) setSelectedId(null);
   }
@@ -326,6 +380,9 @@ export default function WorkspaceClient() {
     }
 
     setUploadingCount(files.length);
+    const shareToken = selectedNote.shareToken || null;
+    let sharedList = [...(selectedNote.sharedFiles || [])];
+    let shareCopyFailed = false;
     try {
       for (const file of files) {
         const path = attachmentStoragePath(code, selectedNote.id, file.name);
@@ -342,6 +399,22 @@ export default function WorkspaceClient() {
           }),
           updatedAt: serverTimestamp(),
         });
+
+        // Shared note: also put this file in the public copy. We
+        // already hold the File, so no download (and no CORS) needed.
+        if (shareToken) {
+          try {
+            const entry = await uploadFileToShare(shareToken, file, path);
+            sharedList = [...sharedList, entry];
+            await updateDoc(doc(db, "workspaces", code, "notes", selectedNote.id), { sharedFiles: sharedList });
+            await writeShareDoc(shareToken, { title, content, sharedFiles: sharedList });
+          } catch (err) {
+            shareCopyFailed = true;
+          }
+        }
+      }
+      if (shareCopyFailed) {
+        setAttachmentError("添付は保存できましたが、共有用のコピーに失敗しました。共有パネルから再試行できます。");
       }
     } catch (err) {
       setAttachmentError("アップロードに失敗しました。もう一度お試しください。");
@@ -380,6 +453,25 @@ export default function WorkspaceClient() {
       attachments: arrayRemove(attachment),
       updatedAt: serverTimestamp(),
     });
+
+    if (selectedNote.shareToken) {
+      const current = selectedNote.sharedFiles || [];
+      const entry = current.find((f) => f.src === attachment.path);
+      if (entry) {
+        try {
+          await deleteObject(storageRef(storage, entry.path));
+        } catch (err) {
+          // already gone
+        }
+        const next = current.filter((f) => f.src !== attachment.path);
+        try {
+          await updateDoc(doc(db, "workspaces", code, "notes", selectedNote.id), { sharedFiles: next });
+          await writeShareDoc(selectedNote.shareToken, { title, content, sharedFiles: next });
+        } catch (err) {
+          // The next autosave will rewrite the public copy.
+        }
+      }
+    }
   }
 
   async function togglePin(note) {
@@ -399,17 +491,94 @@ export default function WorkspaceClient() {
   }
 
   async function handleCopyShareUrl(note) {
-    // This URL opens the whole workspace (the code is embedded in the
-    // path) and auto-selects this note — there is no per-note access
-    // control in this app, so sharing it hands over the same access
-    // as the invite code itself. See README "ノート間リンクの仕組み".
-    const url = `${window.location.origin}/workspace/${code}/?open=${note.id}`;
+    const url = makeShareUrl(window.location.origin, note.shareToken);
     try {
       await navigator.clipboard.writeText(url);
       setShareUrlCopied(true);
       setTimeout(() => setShareUrlCopied(false), 1500);
     } catch (err) {
       window.prompt("コピーできませんでした。以下を手動でコピーしてください:", url);
+    }
+  }
+
+  function describeFailedCopies(failed) {
+    return `添付ファイル${failed.length}件を共有用にコピーできませんでした。本文と、コピーできた添付は共有されています。ストレージのCORS設定が未完了の可能性があります（README「添付ファイルを共有に含めるための設定」）。`;
+  }
+
+  // Publishes a copy of this note under a fresh random token. The
+  // note itself stores the token and the list of copied files, so any
+  // collaborator's client can keep the copy up to date (or end the
+  // share) later.
+  async function handleStartShare() {
+    if (!selectedNote || shareBusy) return;
+    setShareBusy(true);
+    setShareError("");
+    setShareNotice("");
+    const token = generateShareToken();
+    let files = [];
+    try {
+      const result = await reconcileSharedFiles(token, selectedNote.attachments || [], []);
+      files = result.files;
+      await writeShareDoc(token, { title, content, sharedFiles: files });
+      await updateDoc(doc(db, "workspaces", code, "notes", selectedNote.id), {
+        shareToken: token,
+        sharedFiles: files,
+      });
+      if (result.failed.length) setShareNotice(describeFailedCopies(result.failed));
+    } catch (err) {
+      await Promise.allSettled([deleteShare(token, files)]); // don't leave a half-made share behind
+      setShareError("共有リンクを作成できませんでした。もう一度お試しください。");
+    } finally {
+      setShareBusy(false);
+    }
+  }
+
+  // Retries copying attachments that are not part of the share yet.
+  async function handleRetryShareFiles() {
+    if (!selectedNote?.shareToken || shareBusy) return;
+    setShareBusy(true);
+    setShareError("");
+    setShareNotice("");
+    try {
+      const { files, failed } = await reconcileSharedFiles(
+        selectedNote.shareToken,
+        selectedNote.attachments || [],
+        selectedNote.sharedFiles || []
+      );
+      await updateDoc(doc(db, "workspaces", code, "notes", selectedNote.id), { sharedFiles: files });
+      await writeShareDoc(selectedNote.shareToken, { title, content, sharedFiles: files });
+      if (failed.length) setShareNotice(describeFailedCopies(failed));
+    } catch (err) {
+      setShareError("共有用のコピーに失敗しました。もう一度お試しください。");
+    } finally {
+      setShareBusy(false);
+    }
+  }
+
+  // Revokes the link: removes the public copy and its files, then
+  // clears the share fields on the note. Anyone who still has the
+  // link just sees "共有が終了しました".
+  async function stopSharing(note) {
+    await deleteShare(note.shareToken, note.sharedFiles);
+    await updateDoc(doc(db, "workspaces", code, "notes", note.id), {
+      shareToken: deleteField(),
+      sharedFiles: deleteField(),
+    });
+  }
+
+  async function handleStopShare() {
+    if (!selectedNote?.shareToken || shareBusy) return;
+    if (!window.confirm("このノートの共有を停止しますか？共有リンクは使えなくなります。")) return;
+    setShareBusy(true);
+    setShareError("");
+    setShareNotice("");
+    try {
+      await stopSharing(selectedNote);
+      setShareOpen(false);
+    } catch (err) {
+      setShareError("共有を停止できませんでした。もう一度お試しください。");
+    } finally {
+      setShareBusy(false);
     }
   }
 
@@ -661,6 +830,7 @@ export default function WorkspaceClient() {
                       }}
                     >
                       {note.pinned && "📌 "}
+                      {note.shareToken && "🌐 "}
                       {note.attachments?.length > 0 && "📎 "}
                       {note.title || "無題のノート"}
                     </span>
@@ -839,19 +1009,20 @@ export default function WorkspaceClient() {
                   {linkCopied ? "コピーしました" : "🔗"}
                 </button>
                 <button
-                  onClick={() => handleCopyShareUrl(selectedNote)}
-                  title="共有用URLをコピー（このワークスペース全体にアクセスできるリンクです）"
+                  onClick={() => setShareOpen((v) => !v)}
+                  title={selectedNote.shareToken ? "共有中（クリックで共有の設定を開く）" : "このノートだけを共有するリンクを作る"}
+                  aria-expanded={shareOpen}
                   className="tap-target"
                   style={{
                     border: "1px solid rgba(44,24,16,0.15)",
-                    background: shareUrlCopied ? "var(--yellow)" : "transparent",
+                    background: selectedNote.shareToken ? "var(--yellow)" : shareOpen ? "var(--cream)" : "transparent",
                     borderRadius: 8,
                     padding: "8px 12px",
                     fontSize: 14,
                     whiteSpace: "nowrap",
                   }}
                 >
-                  {shareUrlCopied ? "コピーしました" : "📤"}
+                  {selectedNote.shareToken ? "🌐 共有中" : "📤"}
                 </button>
                 <button
                   onClick={() => togglePin(selectedNote)}
@@ -884,6 +1055,123 @@ export default function WorkspaceClient() {
                 </button>
               </div>
             </div>
+            {shareOpen && (
+              <div
+                style={{
+                  padding: "14px 20px",
+                  borderBottom: "1px solid rgba(44,24,16,0.08)",
+                  background: "#fff",
+                }}
+              >
+                {!selectedNote.shareToken ? (
+                  <>
+                    <p style={{ margin: "0 0 6px", fontSize: 14, fontWeight: 700 }}>このノートだけを共有</p>
+                    <p style={{ margin: "0 0 12px", fontSize: 12, color: "#7a6a5c", lineHeight: 1.7 }}>
+                      リンクを知っている人は、このノートのタイトル・本文・添付ファイルを読み取り専用で見られます。
+                      ワークスペースの他のノートや招待コードは見えません。本文中のノートリンクは共有版には含まれません。
+                    </p>
+                    <button
+                      onClick={handleStartShare}
+                      disabled={shareBusy}
+                      className="tap-target"
+                      style={{
+                        border: "none",
+                        background: "var(--amber)",
+                        color: "var(--dark-brown)",
+                        fontWeight: 700,
+                        fontSize: 14,
+                        borderRadius: 8,
+                        padding: "10px 16px",
+                      }}
+                    >
+                      {shareBusy ? "作成中…" : "共有リンクを作成"}
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <p style={{ margin: "0 0 8px", fontSize: 14, fontWeight: 700 }}>🌐 このノートを共有中</p>
+                    <div style={{ display: "flex", gap: 8, marginBottom: 8 }}>
+                      <input
+                        readOnly
+                        value={makeShareUrl(typeof window !== "undefined" ? window.location.origin : "", selectedNote.shareToken)}
+                        onFocus={(e) => e.target.select()}
+                        style={{
+                          flex: 1,
+                          minWidth: 0,
+                          padding: "9px 10px",
+                          borderRadius: 8,
+                          border: "1px solid rgba(44,24,16,0.15)",
+                          fontSize: 16,
+                          fontFamily: "var(--font-body)",
+                        }}
+                      />
+                      <button
+                        onClick={() => handleCopyShareUrl(selectedNote)}
+                        className="tap-target"
+                        style={{
+                          flexShrink: 0,
+                          border: "1px solid rgba(44,24,16,0.15)",
+                          background: shareUrlCopied ? "var(--yellow)" : "var(--cream)",
+                          borderRadius: 8,
+                          padding: "8px 14px",
+                          fontSize: 14,
+                          fontWeight: 600,
+                        }}
+                      >
+                        {shareUrlCopied ? "コピーしました" : "コピー"}
+                      </button>
+                    </div>
+                    <p style={{ margin: "0 0 10px", fontSize: 12, color: "#7a6a5c", lineHeight: 1.7 }}>
+                      リンクを知っている人は誰でも読み取り専用で見られます。編集内容は自動で共有版に反映されます。
+                    </p>
+                    {(selectedNote.attachments || []).some(
+                      (a) => !(selectedNote.sharedFiles || []).some((f) => f.src === a.path)
+                    ) && (
+                      <p style={{ margin: "0 0 10px", fontSize: 12, color: "#8a5a1c", lineHeight: 1.7 }}>
+                        共有に含まれていない添付ファイルがあります。{" "}
+                        <button
+                          onClick={handleRetryShareFiles}
+                          disabled={shareBusy}
+                          style={{
+                            border: "1px solid rgba(44,24,16,0.15)",
+                            background: "var(--cream)",
+                            borderRadius: 6,
+                            padding: "3px 10px",
+                            fontSize: 12,
+                          }}
+                        >
+                          {shareBusy ? "コピー中…" : "もう一度コピー"}
+                        </button>
+                      </p>
+                    )}
+                    <button
+                      onClick={handleStopShare}
+                      disabled={shareBusy}
+                      className="tap-target"
+                      style={{
+                        border: "1px solid rgba(44,24,16,0.15)",
+                        background: "transparent",
+                        color: "#b3401f",
+                        fontWeight: 600,
+                        fontSize: 13,
+                        borderRadius: 8,
+                        padding: "8px 14px",
+                      }}
+                    >
+                      共有を停止
+                    </button>
+                  </>
+                )}
+                {shareError && (
+                  <p role="alert" style={{ margin: "10px 0 0", fontSize: 12, color: "#b3401f" }}>
+                    {shareError}
+                  </p>
+                )}
+                {shareNotice && (
+                  <p style={{ margin: "10px 0 0", fontSize: 12, color: "#8a5a1c", lineHeight: 1.7 }}>{shareNotice}</p>
+                )}
+              </div>
+            )}
             {selectedNote.attachments?.some((a) => a.contentType?.startsWith("image/")) && (
               <div
                 style={{

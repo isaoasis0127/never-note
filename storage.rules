@@ -17,5 +17,19 @@ service firebase.storage {
 
       allow delete: if true;
     }
+
+    // Copies of a shared note's attachments (see lib/shares.js). The
+    // path holds only the random share token — never the workspace
+    // code, which the original attachment URLs do contain. "get" only:
+    // the folder can't be listed without already knowing the token.
+    match /shares/{token}/{fileName} {
+      allow get: if true;
+      allow list: if false;
+
+      allow create, update: if token.matches('^[A-Za-z0-9]{24}$')
+                            && request.resource.size < 10 * 1024 * 1024;
+
+      allow delete: if true;
+    }
   }
 }
